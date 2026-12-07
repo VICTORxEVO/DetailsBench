@@ -889,3 +889,97 @@ def test_every_game_left_out_says_so_on_the_pc_and_the_phone(qapp, tmp_path, mon
         box.close()
     finally:
         w.close()
+
+
+def test_game_stopped_helper_distinguishes_stop_skip_and_failure():
+    import threading
+    from app.ui.run_tests import _game_stopped
+
+    set_ev = threading.Event()
+    set_ev.set()
+    unset_ev = threading.Event()
+
+    stopped_frame = SimpleNamespace(worker=SimpleNamespace(stop_event=set_ev))
+    normal_frame = SimpleNamespace(worker=SimpleNamespace(stop_event=unset_ev))
+    empty_frame = SimpleNamespace(worker=None)
+
+    assert _game_stopped(stopped_frame, "stopped: cooling wait", skipped=False) is True
+    assert _game_stopped(stopped_frame, "stopped: cooling wait", skipped=True) is False
+    assert _game_stopped(empty_frame, SimpleNamespace(stopped=True), skipped=False) is True
+    assert _game_stopped(empty_frame, SimpleNamespace(stopped=True), skipped=True) is False
+    assert _game_stopped(normal_frame, "failed: game crashed", skipped=False) is False
+    assert _game_stopped(empty_frame, "failed: game crashed", skipped=False) is False
+
+
+def test_emergency_stop_on_steam_game_halts_queue_and_cancels_shutdown(qapp, tmp_path, monkeypatch):
+    import threading
+    import app.ui.run_tests as rt
+    from app.automation.runner import RunRecord, RunSummary
+    from app.automation.workload import WorkloadResult
+    from app.games.presets import GamePreset
+    from app.ui import shutdown_after
+
+    with patch.object(MainWindow, "start_scan"):
+        w = MainWindow(Database(str(tmp_path / "w.db")), {"cpu_brand": "quick name"})
+    try:
+        frame = w.frame_panel
+        frame.data_dir = tmp_path / "data"
+        monkeypatch.setattr(rt, "read_offered", lambda games, data_dir: dict(OFFERED))
+        monkeypatch.setattr(shutdown_after, "why_not_offered", lambda *a, **k: None)
+        now, nexts, shut_calls = {"running": False}, [], []
+        monkeypatch.setattr(frame, "refresh_games", lambda: None)
+        monkeypatch.setattr(frame, "select_game", lambda app_id: True)
+        monkeypatch.setattr(frame, "benchmark_game", lambda **kw: now.update(running=True) or True)
+        monkeypatch.setattr(frame, "is_running", lambda: now["running"])
+        monkeypatch.setattr(rt, "when_free", lambda window, start: nexts.append(start))
+        monkeypatch.setattr("app.library.sync.after_run", lambda window, sid: None)
+        real_after_run = shutdown_after.after_run
+        monkeypatch.setattr(
+            shutdown_after, "after_run",
+            lambda window, sid, summary, report: real_after_run(
+                window, sid, summary, report,
+                countdown=lambda win: shut_calls.append("countdown") or False,
+                shutdown=lambda: shut_calls.append("shutdown"),
+            ),
+        )
+
+        games = [entry(i, mode=ASSISTED, group="game", source="steam",
+                       ref={"app_id": i, "name": f"Game {i}", "store": "steam"}) for i in ("1", "2")]
+
+        # Case 1: stopped early (string summary, no session) clears the remaining queue
+        assert start_tests(w, games, ask=lambda *a: RunChoice(3, 1, 0, GamePreset()))
+        w.tests_page.timer.stop()
+        assert [x.entry.id for x in w.run_line] == ["2"]
+        stop_ev = threading.Event()
+        stop_ev.set()
+        frame.worker = SimpleNamespace(stop_event=stop_ev, capture_message="")
+        now["running"] = False
+        frame.on_game_finished(None, "stopped: stopped while waiting for the PC to cool; the game was not started")
+        assert w.run_line == [] and nexts == []
+        assert "Stopped: the tests in line were not started" in w.status_label.text()
+
+        # Case 2: stopped after >= 1 recorded pass halts the queue AND prevents PC auto-shutdown
+        report_file = tmp_path / "game_report.html"
+        report_file.write_text("<html></html>", encoding="utf-8")
+        monkeypatch.setattr(rt, "game_report", lambda window, sid, summary: report_file)
+        sid = w.db.create_session("Game 1", "partial run", is_manual=False)
+        w.db.create_result(sid, "game_1", "game", 60.0, "fps", status="completed", is_warmup=False, run_index=1)
+        w.tests_page.shutdown_box.setEnabled(True)
+        w.tests_page.shutdown_box.setChecked(True)
+
+        assert start_tests(w, games, ask=lambda *a: RunChoice(3, 1, 0, GamePreset(), shutdown_after=True))
+        w.tests_page.timer.stop()
+        assert [x.entry.id for x in w.run_line] == ["2"]
+        summary = RunSummary(
+            records=[RunRecord("game_1", 1, False, WorkloadResult(status="completed", score=60.0, unit="fps"),
+                               1, tmp_path)],
+            stopped=True,
+        )
+        now["running"] = False
+        frame.on_game_finished(sid, summary)
+        assert w.run_line == [] and nexts == []
+        assert shut_calls == []
+        assert "not shut down: the run was stopped" in w.status_label.text()
+    finally:
+        now["running"] = False
+        w.close()

@@ -723,3 +723,44 @@ def test_a_change_found_after_the_last_run_marks_only_that_run_when_each_run_was
     mark_unverified(whole, rec)
     assert each.windows[0].result.status == "completed" and "dlss was 'Quality', not 'Off'" in each.message
     assert whole.windows[0].result.status == "invalid"
+
+
+def test_stopped_game_benchmark_stores_completed_windows_and_marks_summary_stopped(qapp, panel):
+    from app.automation.workload import WorkloadResult
+    from app.frames.game_benchmark import GameCapture, WindowOutcome
+    from app.ui import shutdown_after
+
+    p, db, tmp = panel
+    p.select_presentmon()
+    p.games = lambda: GAMES
+    p.refresh_games()
+
+    class StoppedMidRun:
+        def __init__(self, spec, run_dir, stop_event, progress, sampler_factory=None):
+            self.spec = spec
+            self.stop_event = stop_event
+
+        def run(self):
+            self.stop_event.set()
+            windows = [
+                WindowOutcome(False, 1, WorkloadResult(status="completed", score=60.0, unit="fps",
+                                                       metrics={"low_1pct_fps": (40.0, "fps")})),
+                WindowOutcome(False, 2, WorkloadResult(status="cancelled", error="stopped by user")),
+            ]
+            return GameCapture("recorded", "1 of 2 runs reached the benchmark", process=("Game.exe", 7),
+                               windows=windows)
+
+    p.benchmark_factory = StoppedMidRun
+    run_bench(qapp, p)
+
+    runs = db.get_runs(session_id=p.last_session_id, include_test=True)
+    assert [(r["status"], r["score"]) for r in runs] == [("completed", 60.0), ("cancelled", None)]
+    assert p.last_summary.stopped is True
+    assert ". Stopped." in p.status_label.text()
+    assert "Stopped.." not in p.status_label.text()
+    assert "0 capture(s) not started" not in p.status_label.text()
+
+    report = tmp / "report.html"
+    report.write_text("<html></html>", encoding="utf-8")
+    why = shutdown_after.why_not_now(db, p.last_session_id, p.last_summary, report)
+    assert why is not None and "stopped" in why

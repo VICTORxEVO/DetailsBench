@@ -344,9 +344,15 @@ class GameBenchmarkWorker(QThread):
             self.capture_message = capture.message
             self.progress.emit(capture.message + "; storing the runs...")
             self.session_id = self.create_session(capture)
+            # AutomationRunner only persists the windows already captured above, so do not
+            # pass stop_event to it (an already-set event would skip storing completed runs).
+            # Propagate the worker's stop flag onto the summary instead.
             runner = AutomationRunner(self.db, self.session_id, plan_for(capture, self.spec), self.output_root,
                                       on_progress=self.progress.emit)
-            self.finished_plan.emit(runner.run())
+            summary = runner.run()
+            if self.stop_event.is_set():
+                summary.stopped = True
+            self.finished_plan.emit(summary)
         except Exception as e:
             logger.exception("Game benchmark failed")
             self.finished_plan.emit(f"failed: {e}")
@@ -1295,7 +1301,8 @@ class FrameCapturePanel(QGroupBox):
                     parts.append(f"{kind}: {r.status} ({r.error})")
             text = f"Session #{self.last_session_id}: " + ("; ".join(parts) or "no captures")
             if summary.stopped:
-                text += f". Stopped; {summary.not_started} capture(s) not started."
+                text += (f". Stopped; {summary.not_started} capture(s) not started"
+                         if summary.not_started else ". Stopped")
             if getattr(self.worker, "capture_message", ""):
                 text += f". {self.worker.capture_message}"
         else:

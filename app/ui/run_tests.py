@@ -1342,6 +1342,16 @@ def game_report(window, session_id: Optional[int], summary, opener=None) -> Opti
     return path
 
 
+def _game_stopped(frame, summary, skipped: bool = False) -> bool:
+    """True when a Steam game ended from Stop / Emergency Stop rather than completing or being skipped."""
+    if skipped:
+        return False
+    if getattr(summary, "stopped", False):
+        return True
+    stop_event = getattr(getattr(frame, "worker", None), "stop_event", None)
+    return bool(stop_event is not None and stop_event.is_set())
+
+
 def start_other(window, entry: TestEntry, choice: Optional[RunChoice] = None, after=None,
                 confirmed: bool = False) -> bool:
     """One assisted or manual test: hand it to the flow that already runs it. With a choice from the run
@@ -1365,7 +1375,7 @@ def start_other(window, entry: TestEntry, choice: Optional[RunChoice] = None, af
             if sid is not None:     # a game's results go to the library too, like the Tests screen's (2026-11-13)
                 from app.library.sync import after_run
                 after_run(window, sid)
-            stopped = bool(getattr(summary, "stopped", False)) and not skipped
+            stopped = _game_stopped(frame, summary, skipped=bool(skipped))
             if getattr(summary, "records", None):
                 _line_session(window, sid)
             else:                               # no run stored: the general report still names it (owner, 2026-11-04)
